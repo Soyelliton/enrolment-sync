@@ -1,50 +1,407 @@
+#!/usr/bin/env php
 <?php
 
 declare(strict_types=1);
 
+use EnrolmentSync\Import\Apply\ImportApplier;
+use EnrolmentSync\Import\Classification\DatabaseDiffEngine;
+use EnrolmentSync\Import\Classification\InFileClassifier;
+use EnrolmentSync\Import\Csv\CsvReader;
+use EnrolmentSync\Import\Preview\DryRunPreviewService;
+use EnrolmentSync\Import\Preview\ImportPreviewService;
+use EnrolmentSync\Import\Validation\EmailNormalizer;
+use EnrolmentSync\Import\Validation\LocalDateTimeParser;
+use EnrolmentSync\Import\Validation\NameNormalizer;
+use EnrolmentSync\Import\Validation\RowValidator;
 use EnrolmentSync\Infrastructure\Database\ConnectionFactory;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
+const EXIT_SUCCESS = 0;
+const EXIT_ERROR = 1;
+const EXIT_INVALID_ARGUMENT = 2;
+
+/**
+ * Displays CLI usage.
+ */
+function displayHelp(): void
+{
+    echo <<<HELP
+Enrolment Sync CLI
+
+Usage:
+  php bin/sync create-schema
+  php bin/sync import --file <csv> [--dry-run] [--format=json|text]
+
+Options:
+  --file <csv>       CSV file to import.
+  --dry-run          Preview without modifying permanent database data.
+  --format=<format>  Output format: json or text. Default: text.
+  --help, -h         Display this help message.
+
+Examples:
+  php bin/sync create-schema
+  php bin/sync import --file sample/enrolments_sample.csv --dry-run
+  php bin/sync import --file sample/enrolments_sample.csv --dry-run --format=json
+  php bin/sync import --file sample/enrolments_sample.csv
+
+HELP;
+}
+
+/**
+ * Parses import command arguments.
+ *
+ * @param array<int, string> $arguments
+ *
+ * @return array{
+ *     file: string,
+ *     dry_run: bool,
+ *     format: string
+ * }
+ */
+function parseImportArguments(array $arguments): array
+{
+    $file = null;
+    $dryRun = false;
+    $format = 'text';
+    $formatSpecified = false;
+
+    for ($index = 0; $index < count($arguments); $index++) {
+        $argument = $arguments[$index];
+
+        if ($argument === '--file') {
+            if ($file !== null || !isset($arguments[$index + 1])) {
+                throw new InvalidArgumentException(
+                    'The --file option requires exactly one file path.'
+                );
+            }
+
+            $file = $arguments[++$index];
+
+            if ($file === '' || str_starts_with($file, '--')) {
+                throw new InvalidArgumentException(
+                    'The --file option requires a valid file path.'
+                );
+            }
+
+            continue;
+        }
+
+        if ($argument === '--dry-run') {
+            if ($dryRun) {
+                throw new InvalidArgumentException(
+                    'The --dry-run option cannot be specified more than once.'
+                );
+            }
+
+            $dryRun = true;
+
+            continue;
+        }
+
+        if (str_starts_with($argument, '--format=')) {
+            if ($formatSpecified) {
+                throw new InvalidArgumentException(
+                    'The --format option cannot be specified more than once.'
+                );
+            }
+
+            $formatSpecified = true;
+            $format = substr($argument, strlen('--format='));
+
+            continue;
+        }
+
+        if ($argument === '--format') {
+            if ($formatSpecified || !isset($arguments[$index + 1])) {
+                throw new InvalidArgumentException(
+                    'The --format option requires json or text and can only be specified once.'
+                );
+            }
+
+            $formatSpecified = true;
+            $format = $arguments[++$index];
+
+            continue;
+        }
+
+        if ($argument === '--help' || $argument === '-h') {
+            displayHelp();
+
+            exit(EXIT_SUCCESS);
+        }
+
+        throw new InvalidArgumentException(
+            "Unknown import option: {$argument}"
+        );
+    }
+
+    if ($file === null) {
+        throw new InvalidArgumentException(
+            'The --file option is required.'
+        );
+    }
+
+    if (!in_array($format, ['json', 'text'], true)) {
+        throw new InvalidArgumentException(
+            'Invalid output format. Use json or text.'
+        );
+    }
+
+    return [
+        'file' => $file,
+        'dry_run' => $dryRun,
+        'format' => $format,
+    ];
+}
+
+/**
+ * Creates the shared import dependencies.
+ *
+ * @return array{
+ *     reader: CsvReader,
+ *     validator: RowValidator,
+ *     classifier: InFileClassifier,
+ *     diff_engine: DatabaseDiffEngine
+ * }
+ */
+function createImportDependencies(PDO $connection): array
+{
+    $reader = new CsvReader();
+
+    $validator = new RowValidator(
+        new EmailNormalizer(),
+        new NameNormalizer(),
+        new LocalDateTimeParser()
+    );
+
+    return [
+        'reader' => $reader,
+        'validator' => $validator,
+        'classifier' => new InFileClassifier($connection),
+        'diff_engine' => new DatabaseDiffEngine($connection),
+    ];
+}
+
+/**
+ * Runs a dry-run and streams the required JSON rows.
+ *
+ * @param array{
+ *     reader: CsvReader,
+ *     validator: RowValidator,
+ *     classifier: InFileClassifier,
+ *     diff_engine: DatabaseDiffEngine
+ * } $dependencies
+ */
+function runDryRun(
+    PDO $connection,
+    string $file,
+    string $format,
+    array $dependencies
+): void {
+    $service = new DryRunPreviewService(
+        $connection,
+        $dependencies['reader'],
+        $dependencies['validator'],
+        $dependencies['classifier'],
+        $dependencies['diff_engine']
+    );
+
+    if ($format === 'json') {
+        $output = fopen('php://temp/maxmemory:2097152', 'w+b');
+
+        if ($output === false) {
+            throw new RuntimeException(
+                'Unable to create temporary JSON output.'
+            );
+        }
+
+        try {
+            fwrite($output, '{"rows":[');
+
+            $firstRow = true;
+
+            $service->preview(
+                $file,
+                static function (array $row) use (
+                    $output,
+                    &$firstRow
+                ): void {
+                    if (!$firstRow) {
+                        fwrite($output, ',');
+                    }
+
+                    $firstRow = false;
+
+                    fwrite(
+                        $output,
+                        json_encode(
+                            $row,
+                            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES
+                        )
+                    );
+                }
+            );
+
+            fwrite($output, "]}\n");
+            rewind($output);
+
+            if (stream_copy_to_stream($output, STDOUT) === false) {
+                throw new RuntimeException(
+                    'Unable to write JSON output.'
+                );
+            }
+        } finally {
+            fclose($output);
+        }
+
+        return;
+    }
+
+    $service->preview(
+        $file,
+        static function (array $row): void {
+            printf(
+                "Row %d: %-9s %s\n",
+                $row['line'],
+                $row['action'],
+                $row['reason']
+            );
+        }
+    );
+}
+
+/**
+ * Runs a persistent preview followed by the atomic apply operation.
+ *
+ * @param array{
+ *     reader: CsvReader,
+ *     validator: RowValidator,
+ *     classifier: InFileClassifier,
+ *     diff_engine: DatabaseDiffEngine
+ * } $dependencies
+ */
+function runImport(
+    PDO $connection,
+    string $file,
+    string $format,
+    array $dependencies
+): void {
+    $previewService = new ImportPreviewService(
+        $connection,
+        $dependencies['reader'],
+        $dependencies['validator'],
+        $dependencies['classifier'],
+        $dependencies['diff_engine']
+    );
+
+    $preview = $previewService->preview($file);
+
+    $result = (new ImportApplier($connection))->apply(
+        $preview['batch_id']
+    );
+
+    echo "Import completed successfully.\n";
+    echo "Batch ID: {$preview['batch_id']}\n";
+    echo "Total rows: {$preview['total_rows']}\n";
+    echo "Created: {$result['created']}\n";
+    echo "Updated: {$result['updated']}\n";
+    echo "Unchanged: {$result['unchanged']}\n";
+    echo "Skipped: {$result['skipped']}\n";
+    echo "Conflicts: {$result['conflicts']}\n";
+}
+
 $command = $argv[1] ?? null;
 
 try {
-    if ($command === 'create-schema' && count($argv) === 2) {
-        $pdo = ConnectionFactory::create();
+    if ($command === '--help' || $command === '-h') {
+        displayHelp();
+
+        exit(EXIT_SUCCESS);
+    }
+
+    if ($command === 'create-schema') {
+        if (count($argv) !== 2) {
+            throw new InvalidArgumentException(
+                'create-schema does not accept additional arguments.'
+            );
+        }
+
+        $connection = ConnectionFactory::create();
 
         $schemaPath = dirname(__DIR__) . '/database/schema.sql';
 
         if (!is_file($schemaPath) || !is_readable($schemaPath)) {
-            throw new RuntimeException('Database schema file is missing or unreadable.');
+            throw new RuntimeException(
+                'Database schema file is missing or unreadable.'
+            );
         }
 
         $schema = file_get_contents($schemaPath);
 
         if ($schema === false) {
-            throw new RuntimeException('Unable to read database schema.');
+            throw new RuntimeException(
+                'Unable to read database schema.'
+            );
         }
 
-        $pdo->exec($schema);
+        $connection->exec($schema);
 
         echo "Database schema created successfully.\n";
 
-        exit(0);
+        exit(EXIT_SUCCESS);
     }
 
-    if ($command === '--help' || $command === '-h') {
-        echo "Enrolment Sync CLI\n\n";
-        echo "Usage:\n";
-        echo "  php bin/sync create-schema\n";
-        echo "  php bin/sync import --file <csv> [--dry-run] [--format=json|text]\n";
+    if ($command === 'import') {
+        $options = parseImportArguments(
+            array_slice($argv, 2)
+        );
 
-        exit(0);
+        $filePath = $options['file'];
+
+        if (!is_file($filePath) || !is_readable($filePath)) {
+            throw new RuntimeException(
+                "CSV file does not exist or is not readable: {$filePath}"
+            );
+        }
+
+        $connection = ConnectionFactory::create();
+
+        $dependencies = createImportDependencies($connection);
+
+        if ($options['dry_run']) {
+            runDryRun(
+                $connection,
+                $filePath,
+                $options['format'],
+                $dependencies
+            );
+
+            exit(EXIT_SUCCESS);
+        }
+
+        runImport(
+            $connection,
+            $filePath,
+            $options['format'],
+            $dependencies
+        );
+
+        exit(EXIT_SUCCESS);
     }
 
-    fwrite(STDERR, "Invalid command. Run php bin/sync --help\n");
+    fwrite(
+        STDERR,
+        "Invalid command. Run php bin/sync --help\n"
+    );
 
-    exit(2);
+    exit(EXIT_INVALID_ARGUMENT);
+} catch (InvalidArgumentException $exception) {
+    fwrite(STDERR, "Invalid arguments: {$exception->getMessage()}\n");
+
+    exit(EXIT_INVALID_ARGUMENT);
 } catch (Throwable $exception) {
     fwrite(STDERR, "Error: {$exception->getMessage()}\n");
 
-    exit(1);
+    exit(EXIT_ERROR);
 }
