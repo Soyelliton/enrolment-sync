@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace EnrolmentSync\Import\Classification;
 
 use PDO;
+use Throwable;
 
 final readonly class InFileClassifier
 {
+    private const string DIAGNOSTIC_SAVEPOINT = 'classifier_diagnostic';
+
     public function __construct(
         private PDO $connection,
     ) {
@@ -22,22 +25,27 @@ final readonly class InFileClassifier
      *
      * @throws \InvalidArgumentException
      * @throws \PDOException
+     * @throws Throwable
      */
-    public function classify(int $batchId): void
-    {
+    public function classify(
+        int $batchId,
+        bool $diagnostics = false,
+    ): void {
         if ($batchId <= 0) {
             throw new \InvalidArgumentException(
                 'The import batch ID must be greater than zero.'
             );
         }
 
-        $this->markValidRows($batchId);
-        $this->markRoleConflicts($batchId);
-        $this->markDuplicates($batchId);
+        $this->markValidRows($batchId, $diagnostics);
+        $this->markRoleConflicts($batchId, $diagnostics);
+        $this->markDuplicates($batchId, $diagnostics);
     }
 
-    private function markValidRows(int $batchId): void
-    {
+    private function markValidRows(
+        int $batchId,
+        bool $diagnostics,
+    ): void {
         $sql = <<<'SQL'
             UPDATE import_rows
             SET reason = 'ok'
@@ -46,14 +54,18 @@ final readonly class InFileClassifier
               AND reason IS NULL
             SQL;
 
-        $statement = $this->connection->prepare($sql);
-        $statement->execute([
-            'batch_id' => $batchId,
-        ]);
+        $this->executeClassification(
+            'markValidRows',
+            $sql,
+            ['batch_id' => $batchId],
+            $diagnostics,
+        );
     }
 
-    private function markRoleConflicts(int $batchId): void
-    {
+    private function markRoleConflicts(
+        int $batchId,
+        bool $diagnostics,
+    ): void {
         $sql = <<<'SQL'
             WITH conflicting_groups AS (
                 SELECT
@@ -81,15 +93,21 @@ final readonly class InFileClassifier
               AND staged.course_code = conflicts.course_code
             SQL;
 
-        $statement = $this->connection->prepare($sql);
-        $statement->execute([
-            'group_batch_id' => $batchId,
-            'target_batch_id' => $batchId,
-        ]);
+        $this->executeClassification(
+            'markRoleConflicts',
+            $sql,
+            [
+                'group_batch_id' => $batchId,
+                'target_batch_id' => $batchId,
+            ],
+            $diagnostics,
+        );
     }
 
-    private function markDuplicates(int $batchId): void
-    {
+    private function markDuplicates(
+        int $batchId,
+        bool $diagnostics,
+    ): void {
         $sql = <<<'SQL'
             WITH ranked_rows AS (
                 SELECT
@@ -136,10 +154,87 @@ final readonly class InFileClassifier
               AND staged.reason = 'ok'
             SQL;
 
+        $this->executeClassification(
+            'markDuplicates',
+            $sql,
+            [
+                'batch_id' => $batchId,
+                'target_batch_id' => $batchId,
+            ],
+            $diagnostics,
+        );
+    }
+
+    /**
+     * Executes a classification statement, optionally capturing its
+     * PostgreSQL execution plan before performing the real statement.
+     *
+     * EXPLAIN ANALYZE executes UPDATE statements. The savepoint ensures
+     * those diagnostic changes are rolled back before the real execution.
+     *
+     * @param array<string, int> $parameters
+     */
+    private function executeClassification(
+        string $operation,
+        string $sql,
+        array $parameters,
+        bool $diagnostics,
+    ): void {
+        if (!$diagnostics) {
+            $statement = $this->connection->prepare($sql);
+            $statement->execute($parameters);
+
+            return;
+        }
+
+        $this->connection->exec(
+            'SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
+        );
+
+        try {
+            $explainSql = sprintf(
+                'EXPLAIN (ANALYZE, BUFFERS, VERBOSE, WAL, SETTINGS, FORMAT TEXT) %s',
+                $sql,
+            );
+
+            $statement = $this->connection->prepare($explainSql);
+            $statement->execute($parameters);
+
+            $planRows = $statement->fetchAll(PDO::FETCH_COLUMN);
+            $statement->closeCursor();
+
+            $this->connection->exec(
+                'ROLLBACK TO SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
+            );
+
+            $this->connection->exec(
+                'RELEASE SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
+            );
+
+            error_log(
+                sprintf(
+                    "\n========== PostgreSQL plan: %s ==========\n%s\n========== End plan: %s ==========",
+                    $operation,
+                    implode(PHP_EOL, array_map('strval', $planRows)),
+                    $operation,
+                )
+            );
+        } catch (Throwable $exception) {
+            if ($this->connection->inTransaction()) {
+                $this->connection->exec(
+                    'ROLLBACK TO SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
+                );
+
+                $this->connection->exec(
+                    'RELEASE SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
+                );
+            }
+
+            throw $exception;
+        }
+
+        // Execute the actual classification statement after diagnostics.
         $statement = $this->connection->prepare($sql);
-        $statement->execute([
-            'batch_id' => $batchId,
-            'target_batch_id' => $batchId,
-        ]);
+        $statement->execute($parameters);
     }
 }
