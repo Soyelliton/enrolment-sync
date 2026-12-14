@@ -1,3 +1,4 @@
+
 CREATE TABLE IF NOT EXISTS people (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     email_normalized VARCHAR(320) NOT NULL UNIQUE,
@@ -86,6 +87,8 @@ CREATE TABLE IF NOT EXISTS import_rows (
     raw_row JSONB NOT NULL,
 
     normalized_email VARCHAR(320),
+    first_name VARCHAR(255),
+    last_name VARCHAR(255),
     course_code VARCHAR(100),
     role VARCHAR(20),
 
@@ -127,8 +130,32 @@ CREATE TABLE IF NOT EXISTS import_rows (
         UNIQUE (batch_id, line_number)
 );
 
-CREATE INDEX IF NOT EXISTS idx_import_rows_batch_action
-    ON import_rows(batch_id, action);
 
-CREATE INDEX IF NOT EXISTS idx_import_rows_email_course
-    ON import_rows(normalized_email, course_code);
+-- Enrolment lookup and source-version queries
+CREATE INDEX IF NOT EXISTS idx_enrolments_source_updated_at
+    ON enrolments (source_updated_at);
+
+
+-- Import batch lookup
+CREATE INDEX IF NOT EXISTS idx_import_batches_file_hash
+    ON import_batches (file_sha256);
+
+
+-- Import staging: batch classification
+CREATE INDEX IF NOT EXISTS idx_import_rows_batch_action
+    ON import_rows (batch_id, action);
+
+
+-- Import staging: identity-based duplicate/conflict classification
+CREATE INDEX IF NOT EXISTS idx_import_rows_batch_identity
+    ON import_rows (
+        batch_id,
+        normalized_email,
+        course_code,
+        role
+    );
+
+
+-- Import staging: source timestamp classification
+CREATE INDEX IF NOT EXISTS idx_import_rows_batch_source_updated
+    ON import_rows (batch_id, source_updated_at);

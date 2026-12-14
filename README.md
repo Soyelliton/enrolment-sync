@@ -36,3 +36,5 @@ enrolment-sync/
 ├── composer.json
 ├── Dockerfile
 └── docker-compose.yml
+
+Remove-Item .\smoke-csv.php
