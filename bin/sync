@@ -1,0 +1,50 @@
+<?php
+
+declare(strict_types=1);
+
+use EnrolmentSync\Infrastructure\Database\ConnectionFactory;
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+$command = $argv[1] ?? null;
+
+try {
+    if ($command === 'create-schema' && count($argv) === 2) {
+        $pdo = ConnectionFactory::create();
+
+        $schemaPath = dirname(__DIR__) . '/database/schema.sql';
+
+        if (!is_file($schemaPath) || !is_readable($schemaPath)) {
+            throw new RuntimeException('Database schema file is missing or unreadable.');
+        }
+
+        $schema = file_get_contents($schemaPath);
+
+        if ($schema === false) {
+            throw new RuntimeException('Unable to read database schema.');
+        }
+
+        $pdo->exec($schema);
+
+        echo "Database schema created successfully.\n";
+
+        exit(0);
+    }
+
+    if ($command === '--help' || $command === '-h') {
+        echo "Enrolment Sync CLI\n\n";
+        echo "Usage:\n";
+        echo "  php bin/sync create-schema\n";
+        echo "  php bin/sync import --file <csv> [--dry-run] [--format=json|text]\n";
+
+        exit(0);
+    }
+
+    fwrite(STDERR, "Invalid command. Run php bin/sync --help\n");
+
+    exit(2);
+} catch (Throwable $exception) {
+    fwrite(STDERR, "Error: {$exception->getMessage()}\n");
+
+    exit(1);
+}

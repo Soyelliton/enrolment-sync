@@ -1,0 +1,6 @@
+.git
+.env
+vendor
+web/node_modules
+web/dist
+storage
