@@ -4,10 +4,22 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Import\Validation;
 
+use EnrolmentSync\Import\Classification\ImportReason;
 use EnrolmentSync\Import\Csv\CsvRecord;
 
 final readonly class RowValidator
 {
+    private const ALLOWED_ROLES = [
+        'student',
+        'teacher',
+        'assistant',
+    ];
+
+    private const ALLOWED_STATUSES = [
+        'active',
+        'suspended',
+    ];
+
     public function __construct(
         private EmailNormalizer $emailNormalizer,
         private NameNormalizer $nameNormalizer,
@@ -32,7 +44,7 @@ final readonly class RowValidator
         foreach ($requiredFields as $field) {
             if (trim($record->get($field) ?? '') === '') {
                 return ValidationResult::invalid(
-                    'missing_field',
+                    ImportReason::MISSING_FIELD,
                     "Required field '{$field}' is missing."
                 );
             }
@@ -44,8 +56,25 @@ final readonly class RowValidator
 
         if (!$this->emailNormalizer->isValid($email)) {
             return ValidationResult::invalid(
-                'invalid_email',
+                ImportReason::INVALID_EMAIL,
                 'The email address is invalid.'
+            );
+        }
+
+        $role = strtolower(trim($record->get('role') ?? ''));
+        $status = strtolower(trim($record->get('status') ?? ''));
+
+        if (!in_array($role, self::ALLOWED_ROLES, true)) {
+            throw new \InvalidArgumentException(
+                "Unsupported role '{$role}'. Allowed values: "
+                . implode(', ', self::ALLOWED_ROLES) . '.'
+            );
+        }
+
+        if (!in_array($status, self::ALLOWED_STATUSES, true)) {
+            throw new \InvalidArgumentException(
+                "Unsupported status '{$status}'. Allowed values: "
+                . implode(', ', self::ALLOWED_STATUSES) . '.'
             );
         }
 
@@ -67,20 +96,17 @@ final readonly class RowValidator
             || $sourceUpdatedAt === null
         ) {
             return ValidationResult::invalid(
-                'bad_date',
+                ImportReason::BAD_DATE,
                 'One or more timestamps are invalid or ambiguous.'
             );
         }
 
         if ($endsAt < $startsAt) {
             return ValidationResult::invalid(
-                'ends_before_start',
+                ImportReason::ENDS_BEFORE_START,
                 'The enrolment end date is before its start date.'
             );
         }
-
-        $role = strtolower(trim($record->get('role') ?? ''));
-        $status = strtolower(trim($record->get('status') ?? ''));
 
         return ValidationResult::valid([
             'email' => $email,

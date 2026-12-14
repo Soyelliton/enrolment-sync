@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Import\Validation;
 
-use DateTimeImmutable;
+use EnrolmentSync\Import\Classification\ImportReason;
 
 final readonly class ValidationResult
 {
@@ -13,7 +13,7 @@ final readonly class ValidationResult
      */
     private function __construct(
         public bool $valid,
-        public ?string $reason,
+        public ImportReason $reason,
         public ?string $details,
         public ?array $data,
     ) {
@@ -24,13 +24,29 @@ final readonly class ValidationResult
      */
     public static function valid(array $data): self
     {
-        return new self(true, 'ok', null, $data);
+        return new self(
+            true,
+            ImportReason::OK,
+            null,
+            $data,
+        );
     }
 
     public static function invalid(
-        string $reason,
-        string $details
+        ImportReason $reason,
+        string $details,
     ): self {
-        return new self(false, $reason, $details, null);
+        if ($reason === ImportReason::OK) {
+            throw new \InvalidArgumentException(
+                'An invalid result cannot have the OK reason.'
+            );
+        }
+
+        return new self(
+            false,
+            $reason,
+            $details,
+            null,
+        );
     }
 }
