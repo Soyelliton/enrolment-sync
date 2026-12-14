@@ -103,7 +103,6 @@ final readonly class DryRunPreviewService
 
             $this->inFileClassifier->classify(
                 self::TEMP_BATCH_ID,
-                diagnostics: true,
             );
 
             $this->databaseDiffEngine->classify(
