@@ -5,3 +5,7 @@
 /storage/*
 !/storage/.gitkeep
 .phpunit.cache/
+# Generated benchmark artifacts
+benchmark-200k-diagnostic.txt
+benchmark-200k.json
+sample/enrolments_200k.csv
