@@ -3,31 +3,11 @@
 declare(strict_types=1);
 
 use EnrolmentSync\Import\Classification\InFileClassifier;
+use EnrolmentSync\Infrastructure\Database\ConnectionFactory;
 
 require dirname(__DIR__, 4) . '/vendor/autoload.php';
 
-$host = getenv('DB_HOST') ?: 'db';
-$port = getenv('DB_PORT') ?: '5432';
-$name = getenv('DB_NAME') ?: 'sync';
-$user = getenv('DB_USER') ?: 'sync';
-$password = getenv('DB_PASSWORD') ?: 'sync';
-
-$dsn = sprintf(
-    'pgsql:host=%s;port=%s;dbname=%s',
-    $host,
-    $port,
-    $name
-);
-
-$connection = new PDO(
-    $dsn,
-    $user,
-    $password,
-    [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-    ]
-);
+$connection = ConnectionFactory::create();
 
 $classifier = new InFileClassifier($connection);
 

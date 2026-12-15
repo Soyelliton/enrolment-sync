@@ -47,6 +47,8 @@ services:
     volumes:
       - ./:/app
       - web_node_modules:/app/web/node_modules
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8080}
     ports:
       - "5173:5173"
     command:
