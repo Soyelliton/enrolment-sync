@@ -43,7 +43,10 @@ final readonly class ImportPreviewService
      *     conflicts: int
      * }
      */
-    public function preview(string $filePath): array
+    public function preview(
+        string $filePath,
+        ?string $originalFilename = null,
+    ): array
     {
         if ($this->connection->inTransaction()) {
             throw new RuntimeException(
@@ -57,7 +60,19 @@ final readonly class ImportPreviewService
             );
         }
 
-        $filename = basename($filePath);
+        $filename = basename(
+            str_replace('\\', '/', $originalFilename ?? $filePath)
+        );
+
+        if (
+            $filename === ''
+            || strlen($filename) > 255
+            || preg_match('/[\x00-\x1F\x7F]/', $filename)
+        ) {
+            throw new RuntimeException(
+                'The CSV filename must be valid and contain between 1 and 255 bytes.'
+            );
+        }
 
         if ($filename === '' || strlen($filename) > 255) {
             throw new RuntimeException(

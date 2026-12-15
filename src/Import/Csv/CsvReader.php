@@ -21,13 +21,26 @@ final readonly class CsvReader
         'source_updated_at',
     ];
 
+    private const int FIELD_START = 0;
+    private const int UNQUOTED_FIELD = 1;
+    private const int QUOTED_FIELD = 2;
+    private const int AFTER_QUOTE = 3;
+
+    private const int SCAN_BUFFER_SIZE = 65536;
+
     public function __construct(
         private string $delimiter = ',',
         private string $enclosure = '"',
     ) {
-        if (strlen($this->delimiter) !== 1 || strlen($this->enclosure) !== 1) {
+        if (
+            strlen($this->delimiter) !== 1
+            || strlen($this->enclosure) !== 1
+            || $this->delimiter === $this->enclosure
+            || in_array($this->delimiter, ["\r", "\n"], true)
+            || in_array($this->enclosure, ["\r", "\n"], true)
+        ) {
             throw new RuntimeException(
-                'CSV delimiter and enclosure must each be one character.'
+                'CSV delimiter and enclosure must be distinct single characters.'
             );
         }
     }
@@ -56,6 +69,15 @@ final readonly class CsvReader
         }
 
         try {
+            // Validate CSV quoting before fgetcsv() maps the records.
+            $this->validateCsvStructure($handle);
+
+            if (rewind($handle) === false) {
+                throw new CsvFormatException(
+                    'Unable to rewind CSV file.'
+                );
+            }
+
             $header = fgetcsv(
                 $handle,
                 null,
@@ -107,6 +129,112 @@ final readonly class CsvReader
             }
         } finally {
             fclose($handle);
+        }
+    }
+
+    /**
+     * Validate CSV quoting rules using a bounded-memory streaming scan.
+     *
+     * Supported:
+     * - Quoted fields.
+     * - Escaped enclosure characters.
+     * - Delimiters inside quoted fields.
+     * - Multiline quoted fields.
+     * - LF and CRLF record endings.
+     *
+     * @param resource $handle
+     */
+    private function validateCsvStructure($handle): void
+    {
+        $state = self::FIELD_START;
+        $physicalLine = 1;
+
+        while (!feof($handle)) {
+            $buffer = fread($handle, self::SCAN_BUFFER_SIZE);
+
+            if ($buffer === false) {
+                throw new CsvFormatException(
+                    'Unable to read CSV file.'
+                );
+            }
+
+            $length = strlen($buffer);
+
+            for ($index = 0; $index < $length; $index++) {
+                $character = $buffer[$index];
+
+                if ($character === "\n") {
+                    $physicalLine++;
+                }
+
+                switch ($state) {
+                    case self::FIELD_START:
+                        if ($character === $this->enclosure) {
+                            $state = self::QUOTED_FIELD;
+                        } elseif ($character === $this->delimiter) {
+                            // Empty field.
+                            $state = self::FIELD_START;
+                        } elseif ($character === "\n") {
+                            $state = self::FIELD_START;
+                        } elseif ($character === "\r") {
+                            // Allow CRLF record endings.
+                            $state = self::FIELD_START;
+                        } else {
+                            $state = self::UNQUOTED_FIELD;
+                        }
+
+                        break;
+
+                    case self::UNQUOTED_FIELD:
+                        if ($character === $this->enclosure) {
+                            throw new CsvFormatException(
+                                "CSV contains an unexpected quote on physical line {$physicalLine}."
+                            );
+                        }
+
+                        if (
+                            $character === $this->delimiter
+                            || $character === "\n"
+                            || $character === "\r"
+                        ) {
+                            $state = self::FIELD_START;
+                        }
+
+                        break;
+
+                    case self::QUOTED_FIELD:
+                        if ($character === $this->enclosure) {
+                            $state = self::AFTER_QUOTE;
+                        }
+
+                        break;
+
+                    case self::AFTER_QUOTE:
+                        if ($character === $this->enclosure) {
+                            // Escaped enclosure: "".
+                            $state = self::QUOTED_FIELD;
+                        } elseif ($character === $this->delimiter) {
+                            $state = self::FIELD_START;
+                        } elseif (
+                            $character === "\n"
+                            || $character === "\r"
+                        ) {
+                            $state = self::FIELD_START;
+                        } else {
+                            throw new CsvFormatException(
+                                "CSV contains unexpected data after a closing quote on physical line {$physicalLine}."
+                            );
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        if ($state === self::QUOTED_FIELD) {
+            throw new CsvFormatException(
+                "CSV contains an unterminated quoted field near physical line {$physicalLine}."
+            );
         }
     }
 

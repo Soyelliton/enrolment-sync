@@ -1,0 +1,5 @@
+﻿role,email,notes,status,ends_at,last_name,starts_at,first_name,course_code,source_updated_at
+assistant,john@example.com@example.com,,active,2026-11-27T17:00:00,Doe,2026-03-27T09:00:00,Mei,MATH200,2026-02-27T08:00:00
+teacher,user10@example.com,,suspended,2026-11-16T17:00:00,,2026-03-16T09:00:00,Omar,BIO150,2026-02-16T08:00:00
+assistant,user15@example.com,,suspended,2026-11-14T17:00:00,Doe,2026-03-14T09:00:00,John,ENG120,2026-02-14T08:00:00
+teacher,USER15@EXAMPLE.COM,,active,2026-11-11T17:00:00,Garcia,2026-03-11T09:00:00,Wiremu,ENG120,2026-02-11T08:00:00
