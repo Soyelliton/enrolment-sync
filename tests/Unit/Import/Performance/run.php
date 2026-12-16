@@ -15,7 +15,7 @@ use EnrolmentSync\Import\Validation\LocalDateTimeParser;
 require dirname(__DIR__, 4) . '/vendor/autoload.php';
 
 $testsPassed = 0;
-$testsFailed = 0;360
+$testsFailed = 0;
 
 /**
  * @param callable(): void $callback
