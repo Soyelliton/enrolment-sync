@@ -94,7 +94,7 @@ function insertRow(
         'role' => 'student',
         'source_updated_at' => '2026-02-11 08:00:00+00',
         'action' => null,
-        'reason' => null,
+        'reason' => 'ok',
         'error_details' => null,
     ], $overrides);
 

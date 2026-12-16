@@ -522,8 +522,20 @@ try {
             ...$extraColumns,
         ];
 
-        $rowsStatement = $pdo->prepare(
+        /*
+         * Rejected rows are read through a server-side cursor in bounded
+         * chunks. A plain SELECT makes libpq buffer the entire result in
+         * the PHP process before the first row is returned (outside
+         * memory_limit accounting): about 170 MB RSS for 320k rejects.
+         * The read-only transaction also gives the export one consistent
+         * snapshot.
+         */
+        $pdo->beginTransaction();
+        $pdo->exec('SET TRANSACTION READ ONLY');
+
+        $cursorStatement = $pdo->prepare(
             <<<'SQL'
+                DECLARE rejects_cursor NO SCROLL CURSOR FOR
                 SELECT
                     line_number,
                     action,
@@ -537,9 +549,15 @@ try {
             SQL
         );
 
-        $rowsStatement->execute([
+        $cursorStatement->execute([
             'batch_id' => $batchId,
         ]);
+
+        $rejectsFetchSize = 5000;
+
+        $rowsStatement = $pdo->prepare(
+            "FETCH FORWARD {$rejectsFetchSize} FROM rejects_cursor"
+        );
 
         $output = fopen('php://output', 'wb');
 
@@ -562,35 +580,44 @@ try {
 
         fputcsv($output, $csvHeaders, ',', '"', '');
 
-        while ($row = $rowsStatement->fetch(PDO::FETCH_ASSOC)) {
-            $data = decodeJsonValue($row['raw_row']);
-            $errors = decodeJsonValue($row['error_details']);
+        do {
+            $rowsStatement->execute();
+            $chunk = $rowsStatement->fetchAll(PDO::FETCH_ASSOC);
+            $rowsStatement->closeCursor();
 
-            if (!is_array($data)) {
-                $data = [];
-            }
+            foreach ($chunk as $row) {
+                $data = decodeJsonValue($row['raw_row']);
+                $errors = decodeJsonValue($row['error_details']);
 
-            $errorMessage = is_array($errors)
-                ? (string) ($errors['message'] ?? '')
-                : '';
+                if (!is_array($data)) {
+                    $data = [];
+                }
 
-            $csvRow = [
-                (int) $row['line_number'],
-                $row['action'],
-                $row['reason'],
-                $errorMessage,
-            ];
-
-            foreach (array_slice($csvHeaders, 4) as $headerName) {
-                $value = $data[$headerName] ?? '';
-
-                $csvRow[] = is_scalar($value)
-                    ? (string) $value
+                $errorMessage = is_array($errors)
+                    ? (string) ($errors['message'] ?? '')
                     : '';
-            }
 
-            fputcsv($output, $csvRow, ',', '"', '');
-        }
+                $csvRow = [
+                    (int) $row['line_number'],
+                    $row['action'],
+                    $row['reason'],
+                    $errorMessage,
+                ];
+
+                foreach (array_slice($csvHeaders, 4) as $headerName) {
+                    $value = $data[$headerName] ?? '';
+
+                    $csvRow[] = is_scalar($value)
+                        ? (string) $value
+                        : '';
+                }
+
+                fputcsv($output, $csvRow, ',', '"', '');
+            }
+        } while (count($chunk) === $rejectsFetchSize);
+
+        $pdo->exec('CLOSE rejects_cursor');
+        $pdo->commit();
 
         fclose($output);
         exit;

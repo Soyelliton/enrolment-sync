@@ -17,7 +17,29 @@ final readonly class DryRunPreviewService
 {
     private const int TEMP_BATCH_ID = 1;
 
-    private const int INSERT_BATCH_SIZE = 250;
+    /**
+     * Rows fetched per round trip while streaming classifications.
+     */
+    private const int STREAM_FETCH_SIZE = 10000;
+
+    /**
+     * Columns written for each staged row, in value order.
+     */
+    private const array STAGING_COLUMNS = [
+        'batch_id',
+        'line_number',
+        'raw_row',
+        'normalized_email',
+        'course_code',
+        'role',
+        'starts_at',
+        'ends_at',
+        'status',
+        'source_updated_at',
+        'action',
+        'reason',
+        'error_details',
+    ];
 
     public function __construct(
         private PDO $connection,
@@ -91,7 +113,7 @@ final readonly class DryRunPreviewService
         $this->connection->beginTransaction();
 
         try {
-            $this->createTemporaryImportRowsTable();
+            TemporaryImportRows::create($this->connection);
 
             $totalRows = $this->stageRows($filePath);
 
@@ -146,50 +168,15 @@ final readonly class DryRunPreviewService
     }
 
     /**
-     * Creates a session-local table which shadows the permanent import_rows.
-     *
-     * It intentionally has no foreign key to import_batches.
-     */
-    private function createTemporaryImportRowsTable(): void
-    {
-        $this->connection->exec(
-            <<<'SQL'
-                CREATE TEMPORARY TABLE import_rows (
-                    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-
-                    batch_id BIGINT NOT NULL,
-                    line_number INTEGER NOT NULL,
-                    raw_row JSONB NOT NULL,
-
-                    normalized_email VARCHAR(320),
-                    course_code VARCHAR(100),
-                    role VARCHAR(20),
-
-                    starts_at TIMESTAMPTZ,
-                    ends_at TIMESTAMPTZ,
-                    status VARCHAR(20),
-                    source_updated_at TIMESTAMPTZ,
-
-                    action VARCHAR(20),
-                    reason VARCHAR(40),
-                    error_details JSONB,
-
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-                    CONSTRAINT dry_run_import_rows_batch_line_unique
-                        UNIQUE (batch_id, line_number)
-                )
-                ON COMMIT DROP
-                SQL
-        );
-    }
-
-    /**
      * Streams and validates CSV records into bounded insert batches.
      */
     private function stageRows(string $filePath): int
     {
-        $buffer = [];
+        $writer = new StagingRowWriter(
+            $this->connection,
+            TemporaryImportRows::TABLE,
+            self::STAGING_COLUMNS,
+        );
         $totalRows = 0;
 
         foreach ($this->csvReader->read($filePath) as $record) {
@@ -210,6 +197,7 @@ final readonly class DryRunPreviewService
 
             $rawRow = $record->values;
 
+            // Values follow the order of STAGING_COLUMNS.
             if ($validation->valid) {
                 $data = $validation->data;
 
@@ -223,124 +211,48 @@ final readonly class DryRunPreviewService
                 $rawRow['first_name'] = $data['first_name'];
                 $rawRow['last_name'] = $data['last_name'];
 
-                $buffer[] = [
-                    'batch_id' => self::TEMP_BATCH_ID,
-                    'line_number' => $record->rowNumber,
-                    'raw_row' => $this->encodeJson($rawRow),
-                    'normalized_email' => $data['email'],
-                    'course_code' => $data['course_code'],
-                    'role' => $data['role'],
-                    'starts_at' => $this->formatTimestamp($data['starts_at']),
-                    'ends_at' => $this->formatTimestamp($data['ends_at']),
-                    'status' => $data['status'],
-                    'source_updated_at' => $this->formatTimestamp(
-                        $data['source_updated_at']
-                    ),
-                    'action' => null,
-                    'reason' => null,
-                    'error_details' => null,
-                ];
+                $writer->add([
+                    self::TEMP_BATCH_ID,
+                    $record->rowNumber,
+                    $this->encodeJson($rawRow),
+                    $data['email'],
+                    $data['course_code'],
+                    $data['role'],
+                    $this->formatTimestamp($data['starts_at']),
+                    $this->formatTimestamp($data['ends_at']),
+                    $data['status'],
+                    $this->formatTimestamp($data['source_updated_at']),
+                    null,
+                    'ok',
+                    null,
+                ]);
             } else {
-                $buffer[] = [
-                    'batch_id' => self::TEMP_BATCH_ID,
-                    'line_number' => $record->rowNumber,
-                    'raw_row' => $this->encodeJson($rawRow),
-                    'normalized_email' => null,
-                    'course_code' => null,
-                    'role' => null,
-                    'starts_at' => null,
-                    'ends_at' => null,
-                    'status' => null,
-                    'source_updated_at' => null,
-                    'action' => 'skip',
-                    'reason' => $validation->reason->value,
-                    'error_details' => $this->encodeJson([
+                $writer->add([
+                    self::TEMP_BATCH_ID,
+                    $record->rowNumber,
+                    $this->encodeJson($rawRow),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    'skip',
+                    $validation->reason->value,
+                    $this->encodeJson([
                         'message' => $validation->details,
                     ]),
-                ];
-            }
-
-            if (count($buffer) >= self::INSERT_BATCH_SIZE) {
-                $this->insertRows($buffer);
-                $buffer = [];
+                ]);
             }
         }
 
-        if ($buffer !== []) {
-            $this->insertRows($buffer);
-        }
-
-        // Temporary performance experiment: support classification queries.
-        $this->connection->exec(
-            'CREATE INDEX idx_dry_run_import_rows_identity
-            ON import_rows (
-                batch_id,
-                normalized_email,
-                course_code,
-                role,
-                line_number
-            )'
-        );
+        $writer->flush();
 
         // Refresh planner statistics after bulk staging.
-        $this->connection->exec('ANALYZE import_rows');
+        TemporaryImportRows::analyze($this->connection);
 
         return $totalRows;
-    }
-
-    /**
-     * Inserts a bounded batch of temporary staging rows.
-     *
-     * @param array<int, array<string, int|string|null>> $rows
-     */
-    private function insertRows(array $rows): void
-    {
-        $columns = [
-            'batch_id',
-            'line_number',
-            'raw_row',
-            'normalized_email',
-            'course_code',
-            'role',
-            'starts_at',
-            'ends_at',
-            'status',
-            'source_updated_at',
-            'action',
-            'reason',
-            'error_details',
-        ];
-
-        $values = [];
-        $parameters = [];
-
-        foreach ($rows as $rowIndex => $row) {
-            $placeholders = [];
-
-            foreach ($columns as $columnIndex => $column) {
-                $parameter = "p_{$rowIndex}_{$columnIndex}";
-
-                $placeholders[] = ':' . $parameter;
-                $parameters[$parameter] = $row[$column];
-            }
-
-            $placeholders[2] =
-                'CAST(' . $placeholders[2] . ' AS jsonb)';
-
-            $placeholders[12] =
-                'CAST(' . $placeholders[12] . ' AS jsonb)';
-
-            $values[] = '(' . implode(', ', $placeholders) . ')';
-        }
-
-        $sql = sprintf(
-            'INSERT INTO import_rows (%s) VALUES %s',
-            implode(', ', $columns),
-            implode(', ', $values)
-        );
-
-        $statement = $this->connection->prepare($sql);
-        $statement->execute($parameters);
     }
 
     /**
@@ -412,8 +324,12 @@ final readonly class DryRunPreviewService
      */
     private function streamClassifiedRows(callable $onRow): void
     {
+        // A server-side cursor keeps memory bounded: a plain SELECT would
+        // make libpq buffer every classified row in the PHP process before
+        // the first callback.
         $statement = $this->connection->prepare(
             <<<'SQL'
+                DECLARE dry_run_classified_rows NO SCROLL CURSOR FOR
                 SELECT
                     line_number,
                     action,
@@ -428,15 +344,26 @@ final readonly class DryRunPreviewService
             'batch_id' => self::TEMP_BATCH_ID,
         ]);
 
-        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
-            $onRow([
-                'line' => (int) $row['line_number'],
-                'action' => (string) $row['action'],
-                'reason' => (string) $row['reason'],
-            ]);
-        }
+        $fetch = $this->connection->prepare(
+            'FETCH FORWARD ' . self::STREAM_FETCH_SIZE
+            . ' FROM dry_run_classified_rows'
+        );
 
-        $statement->closeCursor();
+        do {
+            $fetch->execute();
+            $rows = $fetch->fetchAll(PDO::FETCH_ASSOC);
+            $fetch->closeCursor();
+
+            foreach ($rows as $row) {
+                $onRow([
+                    'line' => (int) $row['line_number'],
+                    'action' => (string) $row['action'],
+                    'reason' => (string) $row['reason'],
+                ]);
+            }
+        } while (count($rows) === self::STREAM_FETCH_SIZE);
+
+        $this->connection->exec('CLOSE dry_run_classified_rows');
     }
 
     /**

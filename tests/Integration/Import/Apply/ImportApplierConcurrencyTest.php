@@ -446,12 +446,10 @@ try {
     $previewService = createPreviewService($connection);
 
     $olderPreview = $previewService->preview($olderCsv);
-    $newerPreview = $previewService->preview($newerCsv);
+    $batchIds[] = $olderPreview['batch_id'];
 
-    $batchIds = [
-        $olderPreview['batch_id'],
-        $newerPreview['batch_id'],
-    ];
+    $newerPreview = $previewService->preview($newerCsv);
+    $batchIds[] = $newerPreview['batch_id'];
 
     if (
         $olderPreview['created'] !== 1

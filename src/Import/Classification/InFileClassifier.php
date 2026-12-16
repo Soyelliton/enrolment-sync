@@ -37,35 +37,53 @@ final readonly class InFileClassifier
             );
         }
 
-        $this->markValidRows($batchId, $diagnostics);
-        $this->markRoleConflicts($batchId, $diagnostics);
-        $this->markDuplicates($batchId, $diagnostics);
-    }
+        $startedAt = hrtime(true);
 
-    private function markValidRows(
-        int $batchId,
-        bool $diagnostics,
-    ): void {
-        $sql = <<<'SQL'
-            UPDATE import_rows
-            SET reason = 'ok'
-            WHERE batch_id = :batch_id
-              AND action IS NULL
-              AND reason IS NULL
-            SQL;
+        if ($diagnostics) {
+            error_log(sprintf(
+                '[InFileClassifier] Started batch_id=%d diagnostics=enabled',
+                $batchId,
+            ));
+        }
 
-        $this->executeClassification(
-            'markValidRows',
-            $sql,
-            ['batch_id' => $batchId],
-            $diagnostics,
-        );
+        try {
+            // Valid rows are staged with reason='ok' by ImportPreviewService.
+            $this->markRoleConflicts($batchId, $diagnostics);
+            $this->markDuplicates($batchId, $diagnostics);
+
+            if ($diagnostics) {
+                error_log(sprintf(
+                    '[InFileClassifier] Completed batch_id=%d total_ms=%.2f',
+                    $batchId,
+                    (hrtime(true) - $startedAt) / 1_000_000,
+                ));
+            }
+        } catch (Throwable $exception) {
+            if ($diagnostics) {
+                error_log(sprintf(
+                    '[InFileClassifier] Failed batch_id=%d elapsed_ms=%.2f exception=%s message=%s',
+                    $batchId,
+                    (hrtime(true) - $startedAt) / 1_000_000,
+                    $exception::class,
+                    $exception->getMessage(),
+                ));
+            }
+
+            throw $exception;
+        }
     }
 
     private function markRoleConflicts(
         int $batchId,
         bool $diagnostics,
     ): void {
+        // The matching partial index is:
+        // (batch_id, normalized_email, course_code, role)
+        // WHERE action IS NULL AND reason = 'ok'
+        //   AND normalized_email/course_code/role IS NOT NULL.
+        //
+        // MIN(role) <> MAX(role) is equivalent to COUNT(DISTINCT role) > 1
+        // here because role is filtered to non-NULL values.
         $sql = <<<'SQL'
             WITH conflicting_groups AS (
                 SELECT
@@ -79,7 +97,7 @@ final readonly class InFileClassifier
                   AND course_code IS NOT NULL
                   AND role IS NOT NULL
                 GROUP BY normalized_email, course_code
-                HAVING COUNT(DISTINCT role) > 1
+                HAVING MIN(role) <> MAX(role)
             )
             UPDATE import_rows AS staged
             SET
@@ -166,11 +184,12 @@ final readonly class InFileClassifier
     }
 
     /**
-     * Executes a classification statement, optionally capturing its
-     * PostgreSQL execution plan before performing the real statement.
+     * Executes a classification statement.
      *
-     * EXPLAIN ANALYZE executes UPDATE statements. The savepoint ensures
-     * those diagnostic changes are rolled back before the real execution.
+     * When diagnostics are enabled, a non-executing PostgreSQL EXPLAIN
+     * captures the estimated query plan before the actual statement runs.
+     *
+     * EXPLAIN without ANALYZE does not execute the UPDATE.
      *
      * @param array<string, int> $parameters
      */
@@ -180,12 +199,74 @@ final readonly class InFileClassifier
         array $parameters,
         bool $diagnostics,
     ): void {
-        if (!$diagnostics) {
+        $batchId = (int) (
+            $parameters['batch_id']
+            ?? $parameters['group_batch_id']
+            ?? $parameters['target_batch_id']
+            ?? 0
+        );
+
+        if ($diagnostics) {
+            $this->captureQueryPlan(
+                $operation,
+                $sql,
+                $parameters,
+                $batchId,
+            );
+        }
+
+        // The real classification statement executes exactly once.
+        $executionStartedAt = hrtime(true);
+
+        try {
             $statement = $this->connection->prepare($sql);
             $statement->execute($parameters);
 
-            return;
+            if ($diagnostics) {
+                error_log(sprintf(
+                    '[InFileClassifier] SQL completed operation=%s batch_id=%d affected_rows=%d elapsed_ms=%.2f',
+                    $operation,
+                    $batchId,
+                    $statement->rowCount(),
+                    (hrtime(true) - $executionStartedAt) / 1_000_000,
+                ));
+            }
+        } catch (Throwable $exception) {
+            if ($diagnostics) {
+                error_log(sprintf(
+                    '[InFileClassifier] SQL failed operation=%s batch_id=%d elapsed_ms=%.2f exception=%s message=%s',
+                    $operation,
+                    $batchId,
+                    (hrtime(true) - $executionStartedAt) / 1_000_000,
+                    $exception::class,
+                    $exception->getMessage(),
+                ));
+            }
+
+            throw $exception;
         }
+    }
+
+    /**
+     * Captures the estimated PostgreSQL query plan without executing
+     * the classification statement.
+     *
+     * A savepoint allows the caller's transaction to recover if EXPLAIN
+     * fails, because PostgreSQL marks a transaction as failed after an
+     * SQL error.
+     *
+     * Diagnostic failure is logged but does not prevent the real
+     * classification statement from being attempted.
+     *
+     * @param array<string, int> $parameters
+     */
+    private function captureQueryPlan(
+        string $operation,
+        string $sql,
+        array $parameters,
+        int $batchId,
+    ): void {
+        $diagnosticStartedAt = hrtime(true);
 
         $this->connection->exec(
             'SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
@@ -193,7 +274,7 @@ final readonly class InFileClassifier
 
         try {
             $explainSql = sprintf(
-                'EXPLAIN (ANALYZE, BUFFERS, VERBOSE, WAL, SETTINGS, FORMAT TEXT) %s',
+                'EXPLAIN (COSTS, VERBOSE, SETTINGS, FORMAT TEXT) %s',
                 $sql,
             );
 
@@ -204,21 +285,23 @@ final readonly class InFileClassifier
             $statement->closeCursor();
 
             $this->connection->exec(
-                'ROLLBACK TO SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
-            );
-
-            $this->connection->exec(
                 'RELEASE SAVEPOINT ' . self::DIAGNOSTIC_SAVEPOINT
             );
 
-            error_log(
-                sprintf(
-                    "\n========== PostgreSQL plan: %s ==========\n%s\n========== End plan: %s ==========",
-                    $operation,
-                    implode(PHP_EOL, array_map('strval', $planRows)),
-                    $operation,
-                )
-            );
+            error_log(sprintf(
+                '[InFileClassifier] EXPLAIN completed operation=%s batch_id=%d elapsed_ms=%.2f',
+                $operation,
+                $batchId,
+                (hrtime(true) - $diagnosticStartedAt) / 1_000_000,
+            ));
+
+            error_log(sprintf(
+                "\n========== PostgreSQL estimated plan: %s (batch_id=%d) ==========\n%s\n========== End plan: %s ==========",
+                $operation,
+                $batchId,
+                implode(PHP_EOL, array_map('strval', $planRows)),
+                $operation,
+            ));
         } catch (Throwable $exception) {
             if ($this->connection->inTransaction()) {
                 $this->connection->exec(
@@ -230,11 +313,14 @@ final readonly class InFileClassifier
                 );
             }
 
-            throw $exception;
+            error_log(sprintf(
+                '[InFileClassifier] EXPLAIN failed operation=%s batch_id=%d elapsed_ms=%.2f exception=%s message=%s. Continuing with actual classification.',
+                $operation,
+                $batchId,
+                (hrtime(true) - $diagnosticStartedAt) / 1_000_000,
+                $exception::class,
+                $exception->getMessage(),
+            ));
         }
-
-        // Execute the actual classification statement after diagnostics.
-        $statement = $this->connection->prepare($sql);
-        $statement->execute($parameters);
     }
 }

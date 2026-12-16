@@ -57,6 +57,8 @@ final readonly class ImportApplier
             );
         }
 
+        $this->refreshPlannerStatistics();
+
         $this->connection->beginTransaction();
 
         try {
@@ -93,6 +95,22 @@ final readonly class ImportApplier
 
             throw $exception;
         }
+    }
+
+    /**
+     * Refreshes import_rows statistics before the apply transaction starts.
+     *
+     * The batch was committed by an earlier preview, usually seconds ago,
+     * so autovacuum has rarely analysed it yet and the planner would
+     * estimate about one row for the whole batch. ANALYZE runs in its own
+     * short autocommit transaction here, so its SHARE UPDATE EXCLUSIVE
+     * lock is released immediately instead of being held for the whole
+     * apply. It samples a fixed number of rows, so its cost does not grow
+     * with the batch size.
+     */
+    private function refreshPlannerStatistics(): void
+    {
+        $this->connection->exec('ANALYZE import_rows');
     }
 
     /**
@@ -229,6 +247,44 @@ final readonly class ImportApplier
                 ON enrolment.person_id = existing.person_id
                AND enrolment.course_id = existing.course_id
             WHERE staged.id = existing.id
+              -- Rewrite only rows whose classification actually changes.
+              -- Writing identical values would still create a new row
+              -- version and new entries in every index.
+              AND (staged.action, staged.reason) IS DISTINCT FROM (
+                  CASE
+                      WHEN enrolment.person_id IS NULL
+                          THEN 'create'
+
+                      WHEN staged.source_updated_at
+                           < enrolment.source_updated_at
+                          THEN 'skip'
+
+                      WHEN (
+                          enrolment.role,
+                          enrolment.starts_at,
+                          enrolment.ends_at,
+                          enrolment.status,
+                          enrolment.source_updated_at
+                      ) IS DISTINCT FROM (
+                          staged.role,
+                          staged.starts_at,
+                          staged.ends_at,
+                          staged.status,
+                          staged.source_updated_at
+                      )
+                          THEN 'update'
+
+                      ELSE 'unchanged'
+                  END,
+                  CASE
+                      WHEN enrolment.person_id IS NOT NULL
+                       AND staged.source_updated_at
+                           < enrolment.source_updated_at
+                          THEN 'stale_source'
+
+                      ELSE 'ok'
+                  END
+              )
             SQL;
 
         $statement = $this->connection->prepare($sql);
@@ -309,7 +365,12 @@ final readonly class ImportApplier
      */
     private function applyEnrolments(int $batchId): array
     {
+        // The upsert result is aggregated in SQL. Returning one row per
+        // enrolment would make libpq buffer the whole result set in the
+        // PHP process (outside memory_limit accounting) before the first
+        // fetch: tens of MB at 2M rows.
         $sql = <<<'SQL'
+            WITH upserted AS (
             INSERT INTO enrolments (
                 person_id,
                 course_id,
@@ -359,6 +420,11 @@ final readonly class ImportApplier
                   EXCLUDED.source_updated_at
               )
             RETURNING (xmax = 0) AS was_inserted
+            )
+            SELECT
+                COUNT(*) FILTER (WHERE was_inserted) AS created,
+                COUNT(*) FILTER (WHERE NOT was_inserted) AS updated
+            FROM upserted
             SQL;
 
         $statement = $this->connection->prepare($sql);
@@ -367,27 +433,18 @@ final readonly class ImportApplier
             'batch_id' => $batchId,
         ]);
 
-        $created = 0;
-        $updated = 0;
-
-        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
-            if (
-                $row['was_inserted'] === true
-                || $row['was_inserted'] === 't'
-                || $row['was_inserted'] === '1'
-                || $row['was_inserted'] === 1
-            ) {
-                $created++;
-            } else {
-                $updated++;
-            }
-        }
-
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
         $statement->closeCursor();
 
+        if ($row === false) {
+            throw new RuntimeException(
+                'Unable to read the enrolment upsert result.'
+            );
+        }
+
         return [
-            'created' => $created,
-            'updated' => $updated,
+            'created' => (int) $row['created'],
+            'updated' => (int) $row['updated'],
         ];
     }
 

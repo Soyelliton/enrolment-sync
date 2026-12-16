@@ -12,11 +12,37 @@ final class LocalDateTimeParser
 {
     private const FORMAT = 'Y-m-d\TH:i:s';
 
+    /**
+     * Bound for the parsed-value memo. Large imports repeat the same
+     * timestamps (course start/end times) many times; the memo is
+     * cleared when full so memory stays bounded for any file size.
+     */
+    private const int RESULT_CACHE_LIMIT = 4096;
+
     private DateTimeZone $timezone;
+
+    private DateTimeZone $utc;
+
+    /**
+     * Memo of input string => parsed UTC result (null for rejected
+     * values). parse() is a pure function of its input and the returned
+     * DateTimeImmutable cannot be mutated, so sharing results is safe.
+     *
+     * @var array<string, DateTimeImmutable|null>
+     */
+    private array $resultCache = [];
+
+    /**
+     * UTC offsets observed around each wall-clock day, keyed by day number.
+     *
+     * @var array<int, list<int>|false>
+     */
+    private array $offsetCache = [];
 
     public function __construct()
     {
         $this->timezone = new DateTimeZone('Pacific/Auckland');
+        $this->utc = new DateTimeZone('UTC');
     }
 
     public function parse(?string $value): ?DateTimeImmutable
@@ -26,6 +52,20 @@ final class LocalDateTimeParser
         if ($value === '') {
             return null;
         }
+
+        if (array_key_exists($value, $this->resultCache)) {
+            return $this->resultCache[$value];
+        }
+
+        if (count($this->resultCache) >= self::RESULT_CACHE_LIMIT) {
+            $this->resultCache = [];
+        }
+
+        return $this->resultCache[$value] = $this->parseUncached($value);
+    }
+
+    private function parseUncached(string $value): ?DateTimeImmutable
+    {
 
         // The source format is a local ISO-8601 datetime without an offset.
         if (!preg_match(
@@ -40,7 +80,7 @@ final class LocalDateTimeParser
         $wallClock = DateTimeImmutable::createFromFormat(
             '!' . self::FORMAT,
             $value,
-            new DateTimeZone('UTC')
+            $this->utc
         );
 
         $errors = DateTimeImmutable::getLastErrors();
@@ -62,24 +102,15 @@ final class LocalDateTimeParser
         $wallTimestamp = $wallClock->getTimestamp();
 
         // Gather all offsets that could apply near this local time.
-        $transitions = $this->timezone->getTransitions(
-            $wallTimestamp - 172800,
-            $wallTimestamp + 172800
-        );
+        $offsets = $this->offsetsNear($wallTimestamp);
 
-        if ($transitions === false) {
+        if ($offsets === false) {
             return null;
-        }
-
-        $offsets = [];
-
-        foreach ($transitions as $transition) {
-            $offsets[$transition['offset']] = true;
         }
 
         $candidates = [];
 
-        foreach (array_keys($offsets) as $offset) {
+        foreach ($offsets as $offset) {
             $utcTimestamp = $wallTimestamp - $offset;
 
             $candidate = (new DateTimeImmutable('@' . $utcTimestamp))
@@ -99,6 +130,51 @@ final class LocalDateTimeParser
         $utcTimestamp = (int) array_key_first($candidates);
 
         return (new DateTimeImmutable('@' . $utcTimestamp))
-            ->setTimezone(new DateTimeZone('UTC'));
+            ->setTimezone($this->utc);
+    }
+
+    /**
+     * Returns the distinct UTC offsets in effect around a wall-clock time.
+     *
+     * Offsets are cached per wall-clock day. The cached window covers
+     * [day start - 2 days, day end + 2 days], a superset of the original
+     * [wall time - 2 days, wall time + 2 days] window. Every candidate is
+     * verified by the round-trip check in parse(), so an extra offset can
+     * never produce a false match; and the offset actually in effect at any
+     * valid interpretation is always inside both windows. Results are
+     * therefore identical to querying the window per value.
+     *
+     * @return list<int>|false
+     */
+    private function offsetsNear(int $wallTimestamp): array|false
+    {
+        $day = intdiv($wallTimestamp, 86400) - ($wallTimestamp % 86400 < 0 ? 1 : 0);
+
+        if (array_key_exists($day, $this->offsetCache)) {
+            return $this->offsetCache[$day];
+        }
+
+        if (count($this->offsetCache) >= self::RESULT_CACHE_LIMIT) {
+            $this->offsetCache = [];
+        }
+
+        $dayStart = $day * 86400;
+
+        $transitions = $this->timezone->getTransitions(
+            $dayStart - 172800,
+            $dayStart + 86400 + 172800
+        );
+
+        if ($transitions === false) {
+            return $this->offsetCache[$day] = false;
+        }
+
+        $offsets = [];
+
+        foreach ($transitions as $transition) {
+            $offsets[$transition['offset']] = true;
+        }
+
+        return $this->offsetCache[$day] = array_keys($offsets);
     }
 }

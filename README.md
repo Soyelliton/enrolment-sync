@@ -296,6 +296,28 @@ Observed dry-run results in the development environment:
 
 These are observed results from a development environment, not guaranteed production performance figures. PHP allocated memory is not equivalent to total process resident memory.
 
+### Large imports (200k to 2M rows)
+
+A later audit fixed a 200,000-row preview that never finished: classification ran with stale planner statistics and became quadratic. Preview now classifies in a session temporary table with fresh statistics, stages rows with `COPY`, and writes `import_rows` once. Measured preview + apply on a 2-vCPU development machine:
+
+| Rows | Preview | Apply | PHP peak memory |
+|---:|---:|---:|---:|
+| 10,000 | 0.47 s | 0.25 s | 4 MB |
+| 200,000 | 8.9 s | 3.8 s | 4 MB |
+| 1,000,000 | 47.3 s | 21.4 s | 4 MB |
+| 2,000,000 | 98.6 s | 44.2 s | 4 MB |
+
+See [PERFORMANCE.md](PERFORMANCE.md) for the root cause, all changes, before/after measurements and remaining limitations.
+
+Generate data and benchmark:
+
+```bash
+docker compose exec api php scripts/generate-benchmark-csv.php 500000 /tmp/m500k.csv mixed
+docker compose exec -e IMPORT_CLASSIFIER_DIAGNOSTICS=1 api php -d memory_limit=128M scripts/benchmark-import.php /tmp/m500k.csv
+```
+
+Dashboard uploads are limited by `upload_max_filesize=32M` (about 270k rows); use the CLI for larger files.
+
 ## Project Structure
 
 ```text

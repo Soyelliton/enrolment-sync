@@ -245,14 +245,17 @@ Use a separate temporary-table workflow for CLI dry-run operations.
 The web/API import preview workflow:
 
 1. Creates an import batch.
-2. Reads and validates CSV records incrementally.
-3. Inserts staged rows in bounded batches.
-4. Performs in-file classification.
-5. Compares valid rows with existing database records.
-6. Stores the resulting preview classifications.
-7. Marks the batch as previewed.
+2. Creates a session temporary table named `import_rows` (`ON COMMIT DROP`), which shadows the permanent table for the rest of the transaction.
+3. Reads and validates CSV records incrementally and stages them with `COPY FROM STDIN` in bounded chunks.
+4. Refreshes planner statistics with `ANALYZE` on the temporary table.
+5. Performs in-file classification.
+6. Compares valid rows with existing database records.
+7. Copies the classified rows into the permanent `import_rows` table in CSV order and drops the temporary table.
+8. Marks the batch as previewed.
 
-The implementation uses bounded staging batches rather than retaining the entire CSV in PHP memory.
+All steps run in one transaction, as before. The implementation uses bounded staging chunks rather than retaining the entire CSV in PHP memory.
+
+Classifying in a temporary table means each permanent row is written once, already classified, instead of being inserted and then rewritten (with WAL and five index updates) by every classification step. `ANALYZE` on the temporary table also avoids locking the shared table, so concurrent previews do not wait for each other. Without fresh statistics the planner estimated about one row per batch and chose quadratic nested-loop plans; see `PERFORMANCE.md`.
 
 ### Dry-run staging
 
@@ -565,6 +568,12 @@ The approximately 4 MB figure is PHP allocated peak memory reported by the PHP m
 Runtime and memory usage can vary with hardware, database configuration, indexes, filesystem performance and input characteristics.
 
 The benchmark demonstrates a successful run under the specified PHP memory limit; it is not a substitute for production load testing.
+
+### Large-import audit
+
+A persistent preview of 200,000 rows did not complete: classification statements ran with about one-row estimates and became quadratic. The fix (temporary-table classification with fresh statistics, `COPY` staging, apply-time statistics refresh, rewriting only changed rows at apply, cursor-based streaming of large result sets) and before/after measurements from 10,000 to 2,000,000 rows are recorded in `PERFORMANCE.md`.
+
+Raising `work_mem`, `max_wal_size`, `temp_buffers` or the temporary table's `fillfactor` was measured and not adopted: none improved end-to-end time beyond run-to-run variation.
 
 ---
 

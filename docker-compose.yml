@@ -31,6 +31,7 @@ services:
       DB_USER: ${DB_USER:-sync}
       DB_PASSWORD: ${DB_PASSWORD:-sync}
       DB_NAME: ${DB_NAME:-sync}
+      IMPORT_CLASSIFIER_DIAGNOSTICS: ${IMPORT_CLASSIFIER_DIAGNOSTICS:-false}
     ports:
       - "8080:8080"
     depends_on:

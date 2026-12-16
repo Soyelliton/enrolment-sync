@@ -149,6 +149,12 @@ final readonly class CsvReader
         $state = self::FIELD_START;
         $physicalLine = 1;
 
+        // Byte sets that end a run of "ordinary" bytes in each state.
+        // Runs are skipped with strcspn() instead of a per-byte PHP loop;
+        // the state machine and its error messages are unchanged.
+        $unquotedStops = $this->enclosure . $this->delimiter . "\r\n";
+        $quotedStops = $this->enclosure;
+
         while (!feof($handle)) {
             $buffer = fread($handle, self::SCAN_BUFFER_SIZE);
 
@@ -161,6 +167,29 @@ final readonly class CsvReader
             $length = strlen($buffer);
 
             for ($index = 0; $index < $length; $index++) {
+                if ($state === self::UNQUOTED_FIELD) {
+                    // Ordinary bytes inside an unquoted field cannot change
+                    // the state and contain no line feeds.
+                    $index += strcspn($buffer, $unquotedStops, $index);
+
+                    if ($index >= $length) {
+                        break;
+                    }
+                } elseif ($state === self::QUOTED_FIELD) {
+                    // Everything up to the next enclosure stays quoted;
+                    // only line feeds need counting.
+                    $run = strcspn($buffer, $quotedStops, $index);
+
+                    if ($run > 0) {
+                        $physicalLine += substr_count($buffer, "\n", $index, $run);
+                        $index += $run;
+                    }
+
+                    if ($index >= $length) {
+                        break;
+                    }
+                }
+
                 $character = $buffer[$index];
 
                 if ($character === "\n") {

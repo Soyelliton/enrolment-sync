@@ -17,7 +17,24 @@ use Throwable;
 
 final readonly class ImportPreviewService
 {
-    private const int INSERT_BATCH_SIZE = 250;
+    /**
+     * Columns written for each staged row, in value order.
+     */
+    private const array STAGING_COLUMNS = [
+        'batch_id',
+        'line_number',
+        'raw_row',
+        'normalized_email',
+        'course_code',
+        'role',
+        'starts_at',
+        'ends_at',
+        'status',
+        'source_updated_at',
+        'action',
+        'reason',
+        'error_details',
+    ];
 
     public function __construct(
         private PDO $connection,
@@ -74,12 +91,6 @@ final readonly class ImportPreviewService
             );
         }
 
-        if ($filename === '' || strlen($filename) > 255) {
-            throw new RuntimeException(
-                'The CSV filename must contain between 1 and 255 bytes.'
-            );
-        }
-
         $initialHash = hash_file('sha256', $filePath);
 
         if ($initialHash === false) {
@@ -88,12 +99,48 @@ final readonly class ImportPreviewService
             );
         }
 
+        $previewStartedAt = hrtime(true);
+
+        error_log(sprintf(
+            '[IMPORT] Preview request started | file=%s | size=%.2f MB',
+            $filename,
+            filesize($filePath) / 1024 / 1024,
+        ));
+
         $this->connection->beginTransaction();
 
         try {
+            $batchStartedAt = hrtime(true);
             $batchId = $this->createBatch($filename, $initialHash);
 
-            $totalRows = $this->stageRows($batchId, $filePath);
+            $this->logStage(
+                $batchId,
+                'Batch created',
+                $batchStartedAt,
+                $previewStartedAt,
+            );
+
+            // Rows are staged and classified in a session-local temporary
+            // table (see TemporaryImportRows) and written to the permanent
+            // import_rows table once, already classified.
+            $permanentTable = TemporaryImportRows::resolvePermanentTable(
+                $this->connection
+            );
+            TemporaryImportRows::create($this->connection);
+
+            $stageStartedAt = hrtime(true);
+            $totalRows = $this->stageRows(
+                $batchId,
+                $filePath,
+                $previewStartedAt,
+            );
+
+            $this->logStage(
+                $batchId,
+                sprintf('Staging completed (%d rows)', $totalRows),
+                $stageStartedAt,
+                $previewStartedAt,
+            );
 
             if ($totalRows === 0) {
                 throw new RuntimeException(
@@ -101,7 +148,18 @@ final readonly class ImportPreviewService
                 );
             }
 
+            // Fresh statistics keep the classification plans linear.
+            TemporaryImportRows::analyze($this->connection);
+
+            $hashStartedAt = hrtime(true);
             $finalHash = hash_file('sha256', $filePath);
+
+            $this->logStage(
+                $batchId,
+                'Final checksum completed',
+                $hashStartedAt,
+                $previewStartedAt,
+            );
 
             if ($finalHash === false || !hash_equals($initialHash, $finalHash)) {
                 throw new RuntimeException(
@@ -109,11 +167,63 @@ final readonly class ImportPreviewService
                 );
             }
 
-            $this->inFileClassifier->classify($batchId);
+            $classificationStartedAt = hrtime(true);
+
+            // Diagnostics are disabled by default. Enable them explicitly
+            // with IMPORT_CLASSIFIER_DIAGNOSTICS=1 in the API environment.
+            $classifierDiagnostics = filter_var(
+                getenv('IMPORT_CLASSIFIER_DIAGNOSTICS') ?: 'false',
+                FILTER_VALIDATE_BOOL,
+            );
+
+            $this->inFileClassifier->classify(
+                $batchId,
+                $classifierDiagnostics,
+            );
+
+            $this->logStage(
+                $batchId,
+                'In-file classification completed',
+                $classificationStartedAt,
+                $previewStartedAt,
+            );
+
+            $diffStartedAt = hrtime(true);
 
             $this->databaseDiffEngine->classify($batchId);
 
+            $this->logStage(
+                $batchId,
+                'Database diff classification completed',
+                $diffStartedAt,
+                $previewStartedAt,
+            );
+
+            $summaryStartedAt = hrtime(true);
             $summary = $this->countClassifications($batchId);
+
+            $persistStartedAt = hrtime(true);
+            $persistedRows = TemporaryImportRows::persistTo(
+                $this->connection,
+                $permanentTable,
+            );
+
+            if ($persistedRows !== $totalRows) {
+                throw new RuntimeException(
+                    sprintf(
+                        'Import preview row count mismatch. Staged: %d, persisted: %d.',
+                        $totalRows,
+                        $persistedRows,
+                    )
+                );
+            }
+
+            $this->logStage(
+                $batchId,
+                sprintf('Classified rows persisted (%d rows)', $persistedRows),
+                $persistStartedAt,
+                $previewStartedAt,
+            );
 
             $this->markBatchPreviewed(
                 $batchId,
@@ -121,7 +231,21 @@ final readonly class ImportPreviewService
                 $summary
             );
 
+            $this->logStage(
+                $batchId,
+                'Summary and batch update completed',
+                $summaryStartedAt,
+                $previewStartedAt,
+            );
+
             $this->connection->commit();
+
+            $this->logStage(
+                $batchId,
+                'Preview committed',
+                $previewStartedAt,
+                $previewStartedAt,
+            );
 
             return [
                 'batch_id' => $batchId,
@@ -135,8 +259,21 @@ final readonly class ImportPreviewService
                 'conflicts' => $summary['conflicts'],
             ];
         } catch (Throwable $exception) {
+            error_log(sprintf(
+                '[IMPORT:%s] Preview failed after %.3f sec | error=%s: %s',
+                isset($batchId) ? (string) $batchId : 'not-created',
+                (hrtime(true) - $previewStartedAt) / 1_000_000_000,
+                $exception::class,
+                $exception->getMessage(),
+            ));
+
             if ($this->connection->inTransaction()) {
                 $this->connection->rollBack();
+
+                error_log(sprintf(
+                    '[IMPORT:%s] Transaction rolled back',
+                    isset($batchId) ? (string) $batchId : 'not-created',
+                ));
             }
 
             throw $exception;
@@ -182,9 +319,21 @@ final readonly class ImportPreviewService
     private function stageRows(
         int $batchId,
         string $filePath,
+        int $previewStartedAt,
     ): int {
-        $insertBuffer = [];
+        $writer = new StagingRowWriter(
+            $this->connection,
+            'import_rows',
+            self::STAGING_COLUMNS,
+        );
         $totalRows = 0;
+        $lastProgressLogAt = hrtime(true);
+        $lastLoggedRows = 0;
+
+        error_log(sprintf(
+            '[IMPORT:%d] Staging started',
+            $batchId,
+        ));
 
         foreach ($this->csvReader->read($filePath) as $record) {
             $totalRows++;
@@ -204,6 +353,7 @@ final readonly class ImportPreviewService
 
             $rawRow = $record->values;
 
+            // Values follow the order of STAGING_COLUMNS.
             if ($validation->valid) {
                 $data = $validation->data;
 
@@ -217,106 +367,71 @@ final readonly class ImportPreviewService
                 $rawRow['first_name'] = $data['first_name'];
                 $rawRow['last_name'] = $data['last_name'];
 
-                $insertBuffer[] = [
-                    'batch_id' => $batchId,
-                    'line_number' => $record->rowNumber,
-                    'raw_row' => $this->encodeJson($rawRow),
-                    'normalized_email' => $data['email'],
-                    'course_code' => $data['course_code'],
-                    'role' => $data['role'],
-                    'starts_at' => $this->formatTimestamp($data['starts_at']),
-                    'ends_at' => $this->formatTimestamp($data['ends_at']),
-                    'status' => $data['status'],
-                    'source_updated_at' => $this->formatTimestamp(
-                        $data['source_updated_at']
-                    ),
-                    'action' => null,
-                    'reason' => null,
-                    'error_details' => null,
-                ];
+                $writer->add([
+                    $batchId,
+                    $record->rowNumber,
+                    $this->encodeJson($rawRow),
+                    $data['email'],
+                    $data['course_code'],
+                    $data['role'],
+                    $this->formatTimestamp($data['starts_at']),
+                    $this->formatTimestamp($data['ends_at']),
+                    $data['status'],
+                    $this->formatTimestamp($data['source_updated_at']),
+                    null,
+                    'ok',
+                    null,
+                ]);
             } else {
-                $insertBuffer[] = [
-                    'batch_id' => $batchId,
-                    'line_number' => $record->rowNumber,
-                    'raw_row' => $this->encodeJson($rawRow),
-                    'normalized_email' => null,
-                    'course_code' => null,
-                    'role' => null,
-                    'starts_at' => null,
-                    'ends_at' => null,
-                    'status' => null,
-                    'source_updated_at' => null,
-                    'action' => 'skip',
-                    'reason' => $this->getReasonValue($validation->reason),
-                    'error_details' => $this->encodeJson([
+                $writer->add([
+                    $batchId,
+                    $record->rowNumber,
+                    $this->encodeJson($rawRow),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    'skip',
+                    $this->getReasonValue($validation->reason),
+                    $this->encodeJson([
                         'message' => $validation->details,
                     ]),
-                ];
+                ]);
             }
 
-            if (count($insertBuffer) >= self::INSERT_BATCH_SIZE) {
-                $this->insertRows($insertBuffer);
-                $insertBuffer = [];
+            // Log progress every 10,000 CSV data rows without logging each insert.
+            if ($totalRows - $lastLoggedRows >= 10_000) {
+                $now = hrtime(true);
+
+                error_log(sprintf(
+                    '[IMPORT:%d] Staging progress: read=%d | inserted=%d | elapsed=%.3f sec | PHP memory=%.2f MB | peak=%.2f MB',
+                    $batchId,
+                    $totalRows,
+                    $writer->written(),
+                    ($now - $previewStartedAt) / 1_000_000_000,
+                    memory_get_usage(true) / 1024 / 1024,
+                    memory_get_peak_usage(true) / 1024 / 1024,
+                ));
+
+                $lastLoggedRows = $totalRows;
+                $lastProgressLogAt = $now;
             }
         }
 
-        if ($insertBuffer !== []) {
-            $this->insertRows($insertBuffer);
-        }
+        $writer->flush();
+
+        error_log(sprintf(
+            '[IMPORT:%d] Staging loop finished: read=%d | inserted=%d | last_progress_gap=%.3f sec',
+            $batchId,
+            $totalRows,
+            $writer->written(),
+            (hrtime(true) - $lastProgressLogAt) / 1_000_000_000,
+        ));
 
         return $totalRows;
-    }
-
-    /**
-     * Inserts a bounded batch of staged rows.
-     *
-     * @param array<int, array<string, int|string|null>> $rows
-     */
-    private function insertRows(array $rows): void
-    {
-        $columns = [
-            'batch_id',
-            'line_number',
-            'raw_row',
-            'normalized_email',
-            'course_code',
-            'role',
-            'starts_at',
-            'ends_at',
-            'status',
-            'source_updated_at',
-            'action',
-            'reason',
-            'error_details',
-        ];
-
-        $values = [];
-        $parameters = [];
-
-        foreach ($rows as $rowIndex => $row) {
-            $placeholders = [];
-
-            foreach ($columns as $columnIndex => $column) {
-                $parameter = "p_{$rowIndex}_{$columnIndex}";
-                $placeholders[] = ':' . $parameter;
-
-                $parameters[$parameter] = $row[$column];
-            }
-
-            $placeholders[2] = 'CAST(' . $placeholders[2] . ' AS jsonb)';
-            $placeholders[12] = 'CAST(' . $placeholders[12] . ' AS jsonb)';
-
-            $values[] = '(' . implode(', ', $placeholders) . ')';
-        }
-
-        $sql = sprintf(
-            'INSERT INTO import_rows (%s) VALUES %s',
-            implode(', ', $columns),
-            implode(', ', $values)
-        );
-
-        $statement = $this->connection->prepare($sql);
-        $statement->execute($parameters);
     }
 
     /**
@@ -485,5 +600,22 @@ final readonly class ImportPreviewService
             $value,
             JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
         );
+    }
+
+    private function logStage(
+        int $batchId,
+        string $stage,
+        int $stageStartedAt,
+        int $previewStartedAt,
+    ): void {
+        error_log(sprintf(
+            '[IMPORT:%d] %s | stage=%.3f sec | total=%.3f sec | PHP memory=%.2f MB | peak=%.2f MB',
+            $batchId,
+            $stage,
+            (hrtime(true) - $stageStartedAt) / 1_000_000_000,
+            (hrtime(true) - $previewStartedAt) / 1_000_000_000,
+            memory_get_usage(true) / 1024 / 1024,
+            memory_get_peak_usage(true) / 1024 / 1024,
+        ));
     }
 }
