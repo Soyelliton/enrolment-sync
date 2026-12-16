@@ -2,15 +2,20 @@
 
 ## Overview
 
-ChatGPT was used as an AI-assisted development and review tool during the implementation of the Enrolment Sync challenge.
+AI-assisted tools were used during the development, optimization, testing and documentation of the Enrolment Sync challenge.
 
-The purpose of using AI was to support technical problem-solving, explore implementation approaches, review code, identify edge cases, and improve documentation. AI assistance was not treated as a substitute for understanding or validating the implementation.
+The tools used were:
+
+- **ChatGPT:** Architecture discussions, implementation assistance, debugging, code review, test planning and documentation.
+- **Claude:** Performance investigation, optimization proposals, implementation refinement and performance benchmarking.
+
+AI assistance was used to support technical problem-solving. It was not treated as a substitute for understanding, reviewing or validating the implementation.
 
 ## Areas Where AI Was Used
 
 ### 1. Architecture and Design
 
-AI assistance was used to discuss and review:
+ChatGPT was used to discuss and review:
 
 - Project structure and separation of responsibilities.
 - CSV processing and validation architecture.
@@ -23,7 +28,7 @@ Final implementation decisions were reviewed against the challenge requirements.
 
 ### 2. Implementation Assistance
 
-AI was used as a coding assistant while developing and refining parts of:
+AI assistance was used during the development and refinement of:
 
 - Streaming CSV parsing and malformed CSV detection.
 - Input normalization and validation.
@@ -34,11 +39,31 @@ AI was used as a coding assistant while developing and refining parts of:
 - CLI commands and HTTP API endpoints.
 - React-based import dashboard.
 
-Generated or suggested code was reviewed, adapted, and tested as part of the development process.
+Generated or suggested code was reviewed, adapted and tested as part of the development process.
 
-### 3. Debugging and Code Review
+### 3. Performance Investigation and Optimization
 
-ChatGPT helped investigate implementation issues, reason about edge cases, and review potential failure scenarios.
+Claude was used extensively during the large CSV performance investigation and optimization work documented in `PERFORMANCE.md`.
+
+The work covered:
+
+- Investigating PostgreSQL query plans and incorrect row-count estimates.
+- Moving persistent preview classification to a session temporary table.
+- Using `ANALYZE` to provide accurate planner statistics.
+- Replacing multi-row INSERT staging with PostgreSQL `COPY FROM STDIN`.
+- Reducing unnecessary writes to permanent staging tables.
+- Optimizing CSV structural validation and timestamp parsing.
+- Reducing PHP-side buffering through cursor-based result streaming.
+- Optimizing apply-time classification refresh and result counting.
+- Measuring performance across datasets from 10,000 to 2,000,000 rows.
+
+Optimization proposals were evaluated through measurements rather than accepted automatically. Several database configuration changes and alternative query approaches were tested and not adopted because they did not provide sufficient end-to-end improvement.
+
+The implementation details, benchmark methodology, measurements and rejected alternatives are documented in `PERFORMANCE.md`.
+
+### 4. Debugging and Code Review
+
+ChatGPT helped investigate implementation issues, reason about edge cases and review potential failure scenarios.
 
 This included:
 
@@ -49,21 +74,22 @@ This included:
 - API validation and error handling.
 - Memory usage and large-file processing.
 
-### 4. Testing Support
+### 5. Testing Support
 
-AI assistance was used to identify test scenarios, review expected behaviour, and investigate test failures.
+AI assistance was used to identify test scenarios, review expected behaviour and investigate test failures.
 
 Tests were executed in the Docker environment. Test results and application behaviour were checked against the actual implementation rather than assumed from AI-generated suggestions.
 
-### 5. Documentation
+### 6. Documentation
 
-AI assisted with drafting and reviewing:
+AI assistance was used to draft and review:
 
-- README.md
-- DECISIONS.md
-- AI_USAGE.md
+- `README.md`
+- `DECISIONS.md`
+- `PERFORMANCE.md`
+- `AI_USAGE.md`
 
-Documentation was checked against the implemented behaviour and the challenge requirements.
+Documentation was checked against the implemented behaviour, measured results and challenge requirements.
 
 ## Human Review and Responsibility
 
@@ -75,31 +101,46 @@ This included:
 - Discussing and deciding implementation approaches with AI assistance.
 - Reviewing proposed solutions and requesting changes where necessary.
 - Executing development commands and running automated tests in the Docker environment.
-- Sharing actual command output, errors, and application behaviour for investigation.
-- Checking the implementation through CLI commands, API requests, database results, and browser testing.
+- Sharing actual command output, errors and application behaviour for investigation.
+- Checking the implementation through CLI commands, API requests, database results and browser testing.
+- Reviewing performance measurements and deciding which optimizations to retain.
 - Reviewing the project documentation and deciding what would be included in the submission.
 
-ChatGPT provided substantial assistance with architecture discussions, code generation and refinement, debugging, test development, and documentation. The developer used the resulting suggestions and implementation changes as part of an iterative development and verification process.
+ChatGPT and Claude provided assistance with architecture discussions, code generation and refinement, debugging, performance optimization, test development and documentation.
+
+The developer reviewed and validated the resulting implementation through an iterative development and verification process.
 
 The reported test results and manual checks reflect commands executed and results observed in the development environment. They are not claims that every possible scenario has been independently verified.
 
-The developer takes responsibility for understanding the submitted implementation, its design decisions, its limitations, and the final deliverables.
+The developer takes responsibility for understanding the submitted implementation, its design decisions, its limitations and the final deliverables.
 
 ## Verification
 
-The implementation was tested in the provided Docker-based development environment.
+The implementation was tested in the Docker-based development environment.
 
-The last recorded automated test run completed with:
+The latest locally verified automated test runs completed with:
 
-- **59 tests passed**
-- **0 tests failed**
+- **61 integration tests passed, 0 failed.**
+- **6 performance unit tests passed, 0 failed.**
+- **67 tests passed, 0 failed** across these two recorded suites.
 
-Additional manual checks covered CLI behaviour, API endpoints, frontend workflows, malformed CSV handling, import application, rejects export, and a 200,000-row dry-run benchmark under a 128 MB PHP memory limit.
+`PERFORMANCE.md` also records a separate optimization audit with 78 passing tests in its audit environment. That result is reported separately from the 67 tests independently executed in the local Docker environment.
+
+Additional manual checks covered:
+
+- CLI behaviour and API endpoints.
+- Frontend upload, preview and apply workflows.
+- Malformed CSV handling.
+- Reject CSV export.
+- A 200,000-row CLI dry-run under a 128 MB PHP memory limit.
+- A 200,000-row web import followed by an identical re-import, with all 200,000 rows classified as unchanged and database counts remaining stable.
 
 These results represent observed test runs in the development environment, not a guarantee of behaviour in every production environment.
 
 ## Transparency
 
-AI was used throughout development as a technical assistant for reasoning, coding support, debugging, testing guidance, and documentation.
+AI tools were used throughout development as technical assistants for reasoning, coding support, debugging, performance optimization, testing guidance and documentation.
 
-The final implementation, its verification, and the submitted work remain the developer's responsibility.
+AI-generated suggestions were reviewed and evaluated as part of the development process. Not every proposed approach was adopted.
+
+The final implementation, its verification and the submitted work remain the developer's responsibility.

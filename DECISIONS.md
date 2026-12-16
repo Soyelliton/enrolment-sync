@@ -478,11 +478,13 @@ Additional manual API verification covered:
 
 ### Verified automated test results
 
-The verified automated test run completed with:
+The latest verified automated test runs completed with:
 
-**59 passed, 0 failed.**
+- **61 integration tests passed, 0 failed.**
+- **6 performance unit tests passed, 0 failed.**
+- **67 tests passed, 0 failed** across these two recorded suites.
 
-This result covers the unit and integration test suites executed during the implementation. It should not be interpreted as proof that every possible input or production scenario has been tested.
+These results reflect the test suites executed in the Docker development environment. They should not be interpreted as proof that every possible input or production scenario has been tested.
 
 ### Reasoning
 
